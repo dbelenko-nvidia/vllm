@@ -36,6 +36,19 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
 
         scale_k = K // MXFP8_BLOCK_SIZE
         weight_scale_2d = layer.weight_scale.data[:N, :scale_k].contiguous()
+
+        # flashinfer mm_mxfp8 requires N >= 128. For tiny output dims (e.g. the Qwen3.5
+        # GDN linear-attn in_proj_ba projection, N=16) pad N up to 128 with zero rows --
+        # the matmul stays a true MXFP8 W8A8 GEMM (NO dequantization); the zero-weight
+        # rows produce zero output that is sliced off in apply_weights.
+        MIN_DIM = 128
+        layer.mxfp8_orig_n = N
+        if N < MIN_DIM:
+            pad_n = MIN_DIM - N
+            weight = torch.nn.functional.pad(weight, (0, 0, 0, pad_n))
+            weight_scale_2d = torch.nn.functional.pad(weight_scale_2d, (0, 0, 0, pad_n))
+            N = MIN_DIM
+
         weight_scale_swizzled = swizzle_mxfp8_scale(weight_scale_2d, M=N, K=K)
 
         layer.weight = Parameter(weight.contiguous(), requires_grad=False)
@@ -86,8 +99,15 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
             backend="cutlass",
         )
 
+        # Slice the (possibly zero-padded) output dim back to the real N -- see the
+        # N-padding in process_weights_after_loading. Done before the bias add so the
+        # layer's real [orig_n] bias lines up.
+        orig_n = getattr(layer, "mxfp8_orig_n", N)
+        if orig_n != N:
+            output = output[:, :orig_n]
+
         if bias is not None:
             output = output + bias
 
-        output_shape = (*input_shape[:-1], N)
+        output_shape = (*input_shape[:-1], orig_n)
         return output.view(output_shape)
